@@ -1,0 +1,478 @@
+namespace minesweeper
+
+// Binary state buffer layout (little-endian):
+//   byte 0     : width (u8, 1..=30)
+//   byte 1     : height (u8, 1..=30)
+//   bytes 2..4 : mines count (u16 LE)
+//   byte 4     : status (0=ready, 1=playing, 2=won, 3=lost)
+//   byte 5     : reserved
+//   bytes 6..8 : flags count (u16 LE)
+//   bytes 8..10: revealed count (u16 LE)
+//   bytes 10..12: hit mine cell index (u16 LE, 0xFFFF if none)
+//   bytes 12..16: PRNG state (u32 LE)
+//   bytes 16.. : cell bytes (1 byte per cell, idx = y * width + x)
+//
+// Cell byte bit layout:
+//   bits 0..3 (0x0F): adjacent mine count (0..=8)
+//   bit 4     (0x10): HAS_MINE
+//   bit 5     (0x20): REVEALED
+//   bit 6     (0x40): FLAGGED
+//   bit 7     (0x80): EXPLODED
+
+const HEADER_SIZE: u64 = 16
+const STATUS_READY: u8 = 0
+const STATUS_PLAYING: u8 = 1
+const STATUS_WON: u8 = 2
+const STATUS_LOST: u8 = 3
+
+const MASK_COUNT: u8 = 0x0F
+const FLAG_MINE: u8 = 0x10
+const FLAG_REVEALED: u8 = 0x20
+const FLAG_FLAGGED: u8 = 0x40
+const FLAG_EXPLODED: u8 = 0x80
+
+fn read_u16(buf: [u8], off: u64) -> u32 {
+    let lo = buf[off].to_u64()
+    let hi = buf[off + 1].to_u64()
+    (lo | (hi << 8)).to_u32()
+}
+
+fn write_u16(mut buf: [u8], off: u64, val: u32) {
+    buf[off] = (val & 0xFF).to_u8()
+    buf[off + 1] = ((val >> 8) & 0xFF).to_u8()
+}
+
+fn read_u32(buf: [u8], off: u64) -> u32 {
+    let b0 = buf[off].to_u64()
+    let b1 = buf[off + 1].to_u64()
+    let b2 = buf[off + 2].to_u64()
+    let b3 = buf[off + 3].to_u64()
+    (b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)).to_u32()
+}
+
+fn write_u32(mut buf: [u8], off: u64, val: u32) {
+    buf[off] = (val & 0xFF).to_u8()
+    buf[off + 1] = ((val >> 8) & 0xFF).to_u8()
+    buf[off + 2] = ((val >> 16) & 0xFF).to_u8()
+    buf[off + 3] = ((val >> 24) & 0xFF).to_u8()
+}
+
+// Xorshift32 PRNG (deterministic, wrapping arithmetic)
+@overflow(wrap)
+fn next_rand(mut state: u32) -> u32 {
+    let x = if state == 0 { 0x9E3779B9 } else { state }
+    let x1 = x ^ (x << 13)
+    let x2 = x1 ^ (x1 >> 17)
+    let x3 = x2 ^ (x2 << 5)
+    state = x3
+    x3
+}
+
+fn abs_diff(a: u32, b: u32) -> u32 {
+    if a >= b { a - b } else { b - a }
+}
+
+fn cell_off(idx: u32) -> u64 {
+    HEADER_SIZE + idx.to_u64()
+}
+
+fn count_adjacent_mines(buf: [u8], w: u32, h: u32, cx: u32, cy: u32) -> u8 {
+    let count: u8 = 0
+    let y0 = if cy > 0 { cy - 1 } else { 0 }
+    let y1 = if cy + 1 < h { cy + 1 } else { h - 1 }
+    let x0 = if cx > 0 { cx - 1 } else { 0 }
+    let x1 = if cx + 1 < w { cx + 1 } else { w - 1 }
+    for ny in y0..=y1 {
+        for nx in x0..=x1 {
+            if nx != cx || ny != cy {
+                let idx = ny * w + nx
+                if (buf[cell_off(idx)] & FLAG_MINE) != 0 {
+                    count += 1
+                }
+            }
+        }
+    }
+    count
+}
+
+fn count_adjacent_flags(buf: [u8], w: u32, h: u32, cx: u32, cy: u32) -> u8 {
+    let count: u8 = 0
+    let y0 = if cy > 0 { cy - 1 } else { 0 }
+    let y1 = if cy + 1 < h { cy + 1 } else { h - 1 }
+    let x0 = if cx > 0 { cx - 1 } else { 0 }
+    let x1 = if cx + 1 < w { cx + 1 } else { w - 1 }
+    for ny in y0..=y1 {
+        for nx in x0..=x1 {
+            if nx != cx || ny != cy {
+                let idx = ny * w + nx
+                if (buf[cell_off(idx)] & FLAG_FLAGGED) != 0 {
+                    count += 1
+                }
+            }
+        }
+    }
+    count
+}
+
+fn place_mines(mut buf: [u8], w: u32, h: u32, mines: u32, safe_x: u32, safe_y: u32) {
+    let total = w * h
+    let rng = read_u32(buf, 12)
+    // Prefer keeping the entire 3x3 zone around the first click safe when possible.
+    let use_zone = total > mines + 9
+
+    let placed: u32 = 0
+    let attempts: u32 = 0
+    let max_attempts = total * 64
+
+    while placed < mines && attempts < max_attempts {
+        attempts += 1
+        let r = next_rand(mut rng)
+        let idx = r % total
+        let cx = idx % w
+        let cy = idx / w
+        let is_safe = if use_zone {
+            abs_diff(cx, safe_x) <= 1 && abs_diff(cy, safe_y) <= 1
+        } else {
+            cx == safe_x && cy == safe_y
+        }
+        let off = cell_off(idx)
+        if !is_safe && (buf[off] & FLAG_MINE) == 0 {
+            buf[off] = buf[off] | FLAG_MINE
+            placed += 1
+        }
+    }
+
+    // Deterministic fallback scan in case PRNG hit collisions
+    if placed < mines {
+        for idx in 0..total {
+            if placed >= mines {
+                break
+            }
+            let cx = idx % w
+            let cy = idx / w
+            let off = cell_off(idx)
+            if (cx != safe_x || cy != safe_y) && (buf[off] & FLAG_MINE) == 0 {
+                buf[off] = buf[off] | FLAG_MINE
+                placed += 1
+            }
+        }
+    }
+
+    // Compute adjacent mine counts for all cells
+    for cy in 0..h {
+        for cx in 0..w {
+            let idx = cy * w + cx
+            let off = cell_off(idx)
+            let cnt = count_adjacent_mines(buf, w, h, cx, cy)
+            buf[off] = (buf[off] & 0xF0) | (cnt & MASK_COUNT)
+        }
+    }
+
+    write_u32(mut buf, 12, rng)
+    write_u16(mut buf, 2, placed)
+}
+
+fn reveal_all_mines(mut buf: [u8], total: u32) {
+    for idx in 0..total {
+        let off = cell_off(idx)
+        if (buf[off] & FLAG_MINE) != 0 {
+            buf[off] = buf[off] | FLAG_REVEALED
+        }
+    }
+}
+
+fn check_win(mut buf: [u8], total: u32, mines: u32) {
+    let revealed = read_u16(buf, 8)
+    if revealed + mines >= total {
+        buf[4] = STATUS_WON
+        // Auto-flag all remaining mines on win
+        let flags: u32 = 0
+        for idx in 0..total {
+            let off = cell_off(idx)
+            if (buf[off] & FLAG_MINE) != 0 {
+                buf[off] = buf[off] | FLAG_FLAGGED
+                flags += 1
+            }
+        }
+        write_u16(mut buf, 6, flags)
+    }
+}
+
+pub fn init_board(mut buf: [u8], width: u32, height: u32, mines: u32, seed: u32) -> i32 {
+    if width == 0 || height == 0 || width > 30 || height > 30 {
+        return -1
+    }
+    let total = width * height
+    let need = HEADER_SIZE + total.to_u64()
+    if buf.len() < need {
+        return -2
+    }
+    let max_mines = if total > 1 { total - 1 } else { 0 }
+    let clamped_mines = if mines > max_mines { max_mines } else { mines }
+
+    for i in 0..need {
+        buf[i] = 0
+    }
+    buf[0] = width.to_u8()
+    buf[1] = height.to_u8()
+    write_u16(mut buf, 2, clamped_mines)
+    buf[4] = STATUS_READY
+    buf[5] = 0
+    write_u16(mut buf, 6, 0)
+    write_u16(mut buf, 8, 0)
+    write_u16(mut buf, 10, 0xFFFF)
+    write_u32(mut buf, 12, if seed == 0 { 0x12345678 } else { seed })
+    0
+}
+
+pub fn reveal_cell(mut buf: [u8], x: u32, y: u32) -> i32 {
+    if buf.len() < HEADER_SIZE {
+        return -1
+    }
+    let w = buf[0].to_u64().to_u32()
+    let h = buf[1].to_u64().to_u32()
+    if w == 0 || h == 0 || x >= w || y >= h {
+        return -1
+    }
+    let total = w * h
+    if buf.len() < HEADER_SIZE + total.to_u64() {
+        return -2
+    }
+    let status = buf[4]
+    if status == STATUS_WON || status == STATUS_LOST {
+        return status.to_u64().to_i32()
+    }
+
+    let mines = read_u16(buf, 2)
+    if status == STATUS_READY {
+        place_mines(mut buf, w, h, mines, x, y)
+        buf[4] = STATUS_PLAYING
+    }
+
+    let start_idx = y * w + x
+    let start_off = cell_off(start_idx)
+    let start_cell = buf[start_off]
+    if (start_cell & FLAG_REVEALED) != 0 || (start_cell & FLAG_FLAGGED) != 0 {
+        return buf[4].to_u64().to_i32()
+    }
+
+    if (start_cell & FLAG_MINE) != 0 {
+        buf[start_off] = start_cell | FLAG_REVEALED | FLAG_EXPLODED
+        write_u16(mut buf, 10, start_idx)
+        reveal_all_mines(mut buf, total)
+        buf[4] = STATUS_LOST
+        return STATUS_LOST.to_u64().to_i32()
+    }
+
+    // Iterative flood-fill using an explicit stack
+    let stack: Vec<u32> = []
+    stack.push(start_idx)
+    let revealed = read_u16(buf, 8)
+
+    while !stack.is_empty() {
+        let idx = stack.pop() catch {
+            NotFound { .. } => break
+        }
+        let off = cell_off(idx)
+        let c = buf[off]
+        if (c & FLAG_REVEALED) != 0 || (c & FLAG_FLAGGED) != 0 || (c & FLAG_MINE) != 0 {
+            continue
+        }
+        buf[off] = c | FLAG_REVEALED
+        revealed += 1
+
+        if (c & MASK_COUNT) == 0 {
+            let cx = idx % w
+            let cy = idx / w
+            let y0 = if cy > 0 { cy - 1 } else { 0 }
+            let y1 = if cy + 1 < h { cy + 1 } else { h - 1 }
+            let x0 = if cx > 0 { cx - 1 } else { 0 }
+            let x1 = if cx + 1 < w { cx + 1 } else { w - 1 }
+            for ny in y0..=y1 {
+                for nx in x0..=x1 {
+                    if nx != cx || ny != cy {
+                        let nidx = ny * w + nx
+                        let nc = buf[cell_off(nidx)]
+                        if (nc & FLAG_REVEALED) == 0 && (nc & FLAG_FLAGGED) == 0 {
+                            stack.push(nidx)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    write_u16(mut buf, 8, revealed)
+    let updated_mines = read_u16(buf, 2)
+    check_win(mut buf, total, updated_mines)
+    buf[4].to_u64().to_i32()
+}
+
+pub fn toggle_flag(mut buf: [u8], x: u32, y: u32) -> i32 {
+    if buf.len() < HEADER_SIZE {
+        return -1
+    }
+    let w = buf[0].to_u64().to_u32()
+    let h = buf[1].to_u64().to_u32()
+    if w == 0 || h == 0 || x >= w || y >= h {
+        return -1
+    }
+    let total = w * h
+    if buf.len() < HEADER_SIZE + total.to_u64() {
+        return -2
+    }
+    let status = buf[4]
+    if status == STATUS_WON || status == STATUS_LOST {
+        return status.to_u64().to_i32()
+    }
+    let off = cell_off(y * w + x)
+    let c = buf[off]
+    if (c & FLAG_REVEALED) != 0 {
+        return status.to_u64().to_i32()
+    }
+    let flags = read_u16(buf, 6)
+    if (c & FLAG_FLAGGED) != 0 {
+        buf[off] = c & (0xFF ^ FLAG_FLAGGED)
+        if flags > 0 {
+            flags -= 1
+        }
+    } else {
+        buf[off] = c | FLAG_FLAGGED
+        flags += 1
+    }
+    write_u16(mut buf, 6, flags)
+    status.to_u64().to_i32()
+}
+
+pub fn chord_cell(mut buf: [u8], x: u32, y: u32) -> i32 {
+    if buf.len() < HEADER_SIZE {
+        return -1
+    }
+    let w = buf[0].to_u64().to_u32()
+    let h = buf[1].to_u64().to_u32()
+    if w == 0 || h == 0 || x >= w || y >= h {
+        return -1
+    }
+    let total = w * h
+    if buf.len() < HEADER_SIZE + total.to_u64() {
+        return -2
+    }
+    let status = buf[4]
+    if status != STATUS_PLAYING {
+        return status.to_u64().to_i32()
+    }
+    let c = buf[cell_off(y * w + x)]
+    if (c & FLAG_REVEALED) == 0 {
+        return status.to_u64().to_i32()
+    }
+    let needed = c & MASK_COUNT
+    if needed == 0 {
+        return status.to_u64().to_i32()
+    }
+    let adj_flags = count_adjacent_flags(buf, w, h, x, y)
+    if adj_flags != needed {
+        return status.to_u64().to_i32()
+    }
+
+    let y0 = if y > 0 { y - 1 } else { 0 }
+    let y1 = if y + 1 < h { y + 1 } else { h - 1 }
+    let x0 = if x > 0 { x - 1 } else { 0 }
+    let x1 = if x + 1 < w { x + 1 } else { w - 1 }
+    for ny in y0..=y1 {
+        for nx in x0..=x1 {
+            if nx != x || ny != y {
+                let nc = buf[cell_off(ny * w + nx)]
+                if (nc & FLAG_REVEALED) == 0 && (nc & FLAG_FLAGGED) == 0 {
+                    let st = reveal_cell(mut buf, nx, ny)
+                    if st == STATUS_LOST.to_u64().to_i32() || st == STATUS_WON.to_u64().to_i32() {
+                        return st
+                    }
+                }
+            }
+        }
+    }
+    buf[4].to_u64().to_i32()
+}
+
+// --- WebAssembly / C ABI exports ---
+
+@export("ms_version")
+pub fn ms_version() -> u32 {
+    1
+}
+
+@export("ms_init")
+pub fn ms_init(mut buf: [u8], width: u32, height: u32, mines: u32, seed: u32) -> i32 {
+    init_board(mut buf, width, height, mines, seed)
+}
+
+@export("ms_reveal")
+pub fn ms_reveal(mut buf: [u8], x: u32, y: u32) -> i32 {
+    reveal_cell(mut buf, x, y)
+}
+
+@export("ms_toggle_flag")
+pub fn ms_toggle_flag(mut buf: [u8], x: u32, y: u32) -> i32 {
+    toggle_flag(mut buf, x, y)
+}
+
+@export("ms_chord")
+pub fn ms_chord(mut buf: [u8], x: u32, y: u32) -> i32 {
+    chord_cell(mut buf, x, y)
+}
+
+// CLI entry point (for native smoke run)
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("Blood Minesweeper Engine v1 (build with --target wasm32-unknown-unknown --emit cdylib)\n")?
+}
+
+// --- Unit Tests ---
+
+test "init sets header correctly" {
+    let buf: Vec<u8> = Vec.filled(512, 0)
+    let rc = init_board(mut buf, 9, 9, 10, 42)
+    assert rc == 0
+    assert buf[0] == 9
+    assert buf[1] == 9
+    assert read_u16(buf, 2) == 10
+    assert buf[4] == STATUS_READY
+    assert read_u16(buf, 6) == 0
+    assert read_u16(buf, 8) == 0
+}
+
+test "first click is always safe" {
+    let buf: Vec<u8> = Vec.filled(512, 0)
+    let rc = init_board(mut buf, 9, 9, 10, 12345)
+    assert rc == 0
+    let st = reveal_cell(mut buf, 4, 4)
+    assert st == STATUS_PLAYING.to_u64().to_i32()
+    let center = buf[cell_off(4 * 9 + 4)]
+    assert (center & FLAG_REVEALED) != 0
+    assert (center & FLAG_MINE) == 0
+}
+
+test "flag toggle updates flag count" {
+    let buf: Vec<u8> = Vec.filled(512, 0)
+    assert init_board(mut buf, 9, 9, 10, 99) == 0
+    let _ = toggle_flag(mut buf, 0, 0)
+    assert read_u16(buf, 6) == 1
+    assert (buf[cell_off(0)] & FLAG_FLAGGED) != 0
+    let _ = toggle_flag(mut buf, 0, 0)
+    assert read_u16(buf, 6) == 0
+    assert (buf[cell_off(0)] & FLAG_FLAGGED) == 0
+}
+
+test "can reveal all safe cells to win" {
+    let buf: Vec<u8> = Vec.filled(512, 0)
+    assert init_board(mut buf, 5, 5, 5, 777) == 0
+    let _ = reveal_cell(mut buf, 2, 2)
+    for y in 0..5 {
+        for x in 0..5 {
+            let c = buf[cell_off((y * 5 + x).to_u32())]
+            if (c & FLAG_MINE) == 0 && (c & FLAG_REVEALED) == 0 {
+                let _ = reveal_cell(mut buf, x.to_u32(), y.to_u32())
+            }
+        }
+    }
+    assert buf[4] == STATUS_WON
+}

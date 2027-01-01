@@ -1,0 +1,8 @@
+Package {
+    name: "minesweeper"
+    version: "0.1.0"
+    entry: "minesweeper.main"
+    ffi: Ffi {
+        symbols: ["ms_version", "ms_init", "ms_reveal", "ms_toggle_flag", "ms_chord"]
+    }
+}

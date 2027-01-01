@@ -1,0 +1,19 @@
+{
+  "name": "minesweeper-blood-svelte",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "build:wasm": "cd ../blood && blood build minesweeper.main --target wasm32-unknown-unknown --emit cdylib -o ../web/public/minesweeper.wasm",
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "svelte": "^5.16.0"
+  },
+  "devDependencies": {
+    "@sveltejs/vite-plugin-svelte": "^5.0.3",
+    "vite": "^6.0.7"
+  }
+}

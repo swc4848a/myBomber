@@ -1,0 +1,8 @@
+# Node / Vite
+web/node_modules/
+web/dist/
+web/.vite/
+
+# Local OS / editor
+.DS_Store
+*.log
